@@ -41,7 +41,7 @@ CF_MODEL = os.environ.get("CF_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 CF_CONTEXT_LENGTH = 24000  # Cloudflare's hard input+output token limit for this model (error code 5021)
 CF_BASE = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1"
 
-HAVE_CF_CREDENTIALS = bool(CF_ACCOUNT_ID and CF_API_TOKEN)
+HAVE_CF_CREDENTIALS = bool(CF_ACCOUNT_ID and CF_API_TOKEN) and os.environ.get("CITINETAI_LOCAL_ONLY", "") not in ("1", "true", "yes")   # LOCAL_ONLY pins a run (e.g. a model comparison) to the local model
 USE_CLOUDFLARE = HAVE_CF_CREDENTIALS
 FALLBACK_REASON = ""          # why we left Cloudflare (shown in the banner / notice)
 _LOCAL_LOADED_BY_US = False
@@ -152,12 +152,42 @@ import atexit
 atexit.register(_unload_local_on_exit)
 
 
+BREVITY_HINT = ("\n\n(Reply concisely - roughly 250 words at most, leading with the answer - unless I explicitly ask for "
+                "a long or detailed answer.)")
+
+
+TIME_SENSITIVE_RE = re.compile(r"\b(20(2[5-9]|[3-9]\d)|today|right now|currently|latest|newest|nowadays|this year|these days|"
+                               r"trending|up[- ]to[- ]date|state of the art)\b", re.I)
+RECENCY_HINT = (" This depends on the current date, so begin with one short sentence saying your knowledge may not include "
+                "recent developments and that you can look up current information if I want. Do not state a specific "
+                "cutoff date - you do not know it.")
+
+
+def with_brevity_hint(messages: list) -> list:
+    """Small models ignore a length rule buried in a long system prompt but follow one right next to the question, so
+    add a short hint to the end of the user's latest typed message. Only in the request payload (a copy); the stored
+    history is untouched, and system notes / summaries / slash-command payloads are left alone."""
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if m["role"] != "user":
+            continue
+        text = m.get("content") or ""
+        if text.startswith("[") or not text.strip():   # [system note], [I ran /browse], [Summary ...], [I pasted ...]
+            return messages
+        out = list(messages)
+        hint = BREVITY_HINT[:-1] + RECENCY_HINT + ")" if TIME_SENSITIVE_RE.search(text) else BREVITY_HINT
+        out[i] = dict(m, content=text + hint)
+        return out
+    return messages
+
+
 def call_model(messages, tools=None):
     """One chat-completions call against the active backend. If Cloudflare reports its limit reached (or is
     unreachable), switch to the local model and retry the same request once. Returns the message dict."""
     for attempt in (0, 1):
         # Cloudflare rejects `content: null` on assistant tool-call messages (error 5006); "" is accepted everywhere.
         clean = [dict(m, content="") if m.get("content") is None else m for m in messages]
+        clean = with_brevity_hint(clean)
         payload = {"model": MODEL, "messages": clean, "temperature": 0.2}
         if tools:
             payload["tools"] = tools
@@ -179,6 +209,175 @@ def call_model(messages, tools=None):
                 if switch_to_local(f"HTTP {status}" if status else "unreachable"):
                     continue
             raise
+
+
+# --- Keeping a long conversation inside the model's context ---------------------------------------------------
+# History used to grow forever: a few long answers (or one browsed page) overflowed the local model's 12k context and
+# every later request failed. Before each model call the history is checked against a conservative token budget and,
+# when over it, (1) bulky old tool outputs are shortened, (2) the older turns are summarized by the model into compact
+# notes (goals, facts the user gave, recommendations, files changed), keeping the latest turn intact, and (3) as a last
+# resort the oldest turns are dropped. The user is told whenever this happens.
+HISTORY_OUTPUT_RESERVE = 2500   # tokens kept free for the model's reply
+TOOL_KEEP_CHARS = 600           # an old tool output is shortened to this many characters
+SUMMARY_MARKER = "[Summary of our earlier conversation - the full text was removed to fit the model's context]"
+
+
+def _tokens(text: str) -> int:
+    return len(text) // 3 + 1   # deliberately conservative (~3 chars per token)
+
+
+def message_tokens(m: dict) -> int:
+    n = _tokens(m.get("content") or "") + 4
+    for tc in m.get("tool_calls") or []:
+        n += _tokens(json.dumps(tc))
+    return n
+
+
+def history_tokens(messages: list) -> int:
+    return sum(message_tokens(m) for m in messages)
+
+
+def history_budget() -> int:
+    return MODEL_CONTEXT_LENGTH - HISTORY_OUTPUT_RESERVE - _tokens(json.dumps(AGENT_TOOLS))
+
+
+def _turn_starts(messages: list) -> list:
+    return [i for i, m in enumerate(messages) if m["role"] == "user"]
+
+
+def summarize_messages(old: list) -> str:
+    """Ask the model for compact working notes covering `old`. Raises on failure."""
+    lines = []
+    for m in old:
+        text = (m.get("content") or "").strip()
+        if m["role"] == "assistant" and m.get("tool_calls"):
+            text = (text + " " if text else "") + "[called tools: " + ", ".join(tc["function"]["name"] for tc in m["tool_calls"]) + "]"
+        elif m["role"] == "tool":
+            text = text[:300]
+        elif len(text) > 2500:
+            text = text[:2500] + " ..."
+        lines.append(f"{m['role'].upper()}: {text}")
+    cap = 3 * max(2000, MODEL_CONTEXT_LENGTH - 3500)   # characters the summarizing request itself may use
+    while len("\n\n".join(lines)) > cap and len(lines) > 1:
+        lines.pop(0)   # keep the most recent part if it will not all fit
+    request = [
+        {"role": "system", "content": "You write compact working notes."},
+        {"role": "user", "content": "Here is an earlier part of a conversation between a user and an AI assistant:\n\n"
+                                    + "\n\n".join(lines)
+                                    + "\n\nWrite compact notes the assistant can rely on to keep helping. Keep: the user's goals, "
+                                      "constraints and preferences; facts the user gave (names, details); decisions made; the specific "
+                                      "recommendations, tools, stack and steps the assistant proposed; files created or changed; "
+                                      "anything still pending. Do not add new information. At most 300 words."},
+    ]
+    text = (call_model(request, None).get("content") or "").strip()
+    if not text:
+        raise ValueError("empty summary")
+    return text
+
+
+def compact_history(messages: list, budget: int = None, summarize=None) -> str:
+    """Make `messages` fit the budget (in place). Returns a short description of what was done, or "" if nothing."""
+    budget = budget or history_budget()
+    if history_tokens(messages) <= budget:
+        return ""
+    starts = _turn_starts(messages)
+    last = starts[-1] if starts else len(messages)
+    done = []
+
+    # 1. shorten bulky tool outputs from earlier turns
+    shortened = 0
+    for m in messages[:last]:
+        if m["role"] == "tool" and len(m.get("content") or "") > TOOL_KEEP_CHARS:
+            m["content"] = m["content"][:TOOL_KEEP_CHARS] + "\n[... earlier tool output shortened to save space ...]"
+            shortened += 1
+    if shortened:
+        done.append(f"shortened {shortened} earlier tool output(s)")
+    if history_tokens(messages) <= budget:
+        return "; ".join(done)
+
+    # 2. summarize everything before the latest turn into compact notes
+    old = messages[1:last]
+    if old:
+        try:
+            summary = (summarize or summarize_messages)(old)
+        except Exception:
+            summary = None
+        if summary:
+            messages[1:last] = [{"role": "user", "content": SUMMARY_MARKER + "\n" + summary},
+                                {"role": "assistant", "content": "Understood. I will continue from these notes."}]
+            done.append(f"summarized {len(old)} earlier message(s)")
+            if history_tokens(messages) <= budget:
+                return "; ".join(done)
+
+    # 3. last resort: drop the oldest turns, always keeping the system prompt and the latest turn
+    dropped = 0
+    while history_tokens(messages) > budget:
+        starts = _turn_starts(messages)
+        if len(starts) < 2:
+            break
+        cut = starts[1]
+        dropped += cut - 1
+        del messages[1:cut]
+    if dropped:
+        done.append(f"dropped {dropped} oldest message(s)")
+
+    # 4. the latest turn alone is too big: shorten its bulky tool outputs too
+    if history_tokens(messages) > budget:
+        for m in messages:
+            if m["role"] == "tool" and len(m.get("content") or "") > 2500:
+                m["content"] = m["content"][:2500] + "\n[... shortened to fit the model's context ...]"
+        done.append("shortened tool outputs in the current turn")
+    return "; ".join(done)
+
+
+def _looks_like_context_error(exc) -> bool:
+    body = ""
+    try:
+        body = exc.response.text
+    except Exception:
+        pass
+    text = (str(exc) + " " + body).lower()
+    return any(k in text for k in ("context", "5021", "too long", "too many tokens", "token limit", "maximum", "exceeds"))
+
+
+CANT_BROWSE_RE = re.compile(
+    r"(\bI\s+(?:can(?:'|no)t|cannot|am unable to|am not able to|do(?:n't| not) have (?:the )?(?:ability|capability|access) to)\s+"
+    r"(?:directly\s+|actually\s+)?(?:browse|access (?:the )?(?:web|internet)|search (?:the )?(?:web|internet)|look (?:it )?up online|"
+    r"fetch (?:live|real-time|current))|"
+    r"\bI\s+(?:do(?:n't| not) have|have no) (?:access to )?(?:real-time|live|current) (?:data|information|prices?|web access|internet access))", re.I)
+BROWSE_CORRECTION = ("[system note] That is not right: you CAN look things up - you have the browse_web tool. Use it now: to search "
+                     "the web open https://html.duckduckgo.com/html/?q=<url-encoded query> (or open a relevant site directly), "
+                     "then answer from what you read and name the site you used. Do not say you cannot browse.")
+
+
+def claims_cannot_browse(text: str) -> bool:
+    return bool(CANT_BROWSE_RE.search(text or ""))
+
+
+def _turn_start(messages: list) -> int:
+    """Index of the user's latest typed message (not a [system note])."""
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i]["role"] == "user" and not (messages[i].get("content") or "").startswith("[system note]"):
+            return i
+    return 0
+
+
+def call_model_with_room(messages: list, tools=None):
+    """call_model, after making sure the history fits (and once more, harder, if the server still says it is too long)."""
+    if history_tokens(messages) > history_budget():
+        with ui.thinking("Making room in the conversation..."):
+            note = compact_history(messages)
+        if note:
+            ui.note(f"(conversation shortened to fit the model's context: {note})")
+    try:
+        return call_model(messages, tools)
+    except Exception as e:
+        if not _looks_like_context_error(e):
+            raise
+        note = compact_history(messages, budget=int(history_budget() * 0.6))
+        if note:
+            ui.note(f"(the model said the conversation was too long; shortened it: {note})")
+        return call_model(messages, tools)
 
 
 def find_verification_command(repo_path: Path):
@@ -545,7 +744,7 @@ AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "browse_web",
-            "description": "Open a web page in Chrome and return its text plus a list of its links. Use it whenever the user asks you to open, browse, visit, read, check or summarize a website or page - then answer from the returned text; never ask the user to paste the page. The scheme is optional (ferg.tech is fine). To go deeper (an About or Careers page, a project), call it again with a URL taken from the returned links. Only pass search_query when the user wants to SEARCH for something on the site (it is typed into the page's search box and submitted); do not pass the user's instruction (e.g. 'summarize') as search_query.",
+            "description": "Open a web page in Chrome and return its text plus a list of its links. Use it whenever the user asks you to open, browse, visit, read, check or summarize a website or page - then answer from the returned text; never ask the user to paste the page. The scheme is optional (ferg.tech is fine). To go deeper (an About or Careers page, a project), call it again with a URL taken from the returned links. Only pass search_query when the user wants to SEARCH for something on the site (it is typed into the page's search box and submitted); do not pass the user's instruction (e.g. 'summarize') as search_query. TO SEARCH THE WEB or look up anything current (prices, news, latest versions, facts you are unsure of), open https://html.duckduckgo.com/html/?q=<url-encoded query> and read the results, then open a result's link if you need more; cite the site you used.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -968,6 +1167,8 @@ def execute_tool_call(name: str, args: dict) -> str:
             target = Path(args.get("directory", "."))
             if not target.exists():
                 return f"Directory not found: {target}"
+            if not target.is_dir():
+                return f"{target} is a file, not a folder. Use read_text_file to read it."
             items = [str(p.relative_to(target)) + ("/" if p.is_dir() else "") for p in target.iterdir()]
             return "\n".join(items) if items else "(Empty directory)"
 
@@ -1007,6 +1208,8 @@ def execute_tool_call(name: str, args: dict) -> str:
             return run_powershell(args["command"])
     except KeyError as e:
         return f"Error: missing required argument {e}."
+    except Exception as e:   # a tool failing must never take the whole session down: tell the model what went wrong
+        return f"Error: {name} failed ({type(e).__name__}: {e}). Nothing else was changed by this call."
 
     return f"DENIED by policy: no handler for '{name}'."
 
@@ -1016,7 +1219,8 @@ AGENT_TOOLS.append({
     "function": {
         "name": "edit_file",
         "description": (
-            "Create or modify a file in the current workspace. This is the ONLY way to write or change files "
+            "Create or modify a file in the current workspace (folders are created automatically: to make notes/a.md just create "
+            "that file - never try to 'create a directory'). This is the ONLY way to write or change files "
             "(do not write files with PowerShell). The change is made in an isolated preview copy first; the user "
             "sees a diff and must approve before the real file changes. Describe the change precisely, including "
             "edge cases. The result says APPLIED, DENIED or NOT APPLIED, and includes test output when tests exist - "
@@ -1071,7 +1275,7 @@ def is_edit_done(edit_result: str) -> bool:
 
 def build_system_prompt(cwd: Path) -> str:
     return (
-        f"You are CitinetAI, a local Windows OS assistant running in {cwd}. "
+        f"You are CitinetAI, a local Windows OS assistant running in {cwd}. Today's date is {datetime.now():%Y-%m-%d}. "
         "Tools: list_files, read_text_file, inspect_image (vision), edit_file, browse_web and browser_* (Chrome), ask_user, run_powershell. "
         "Rules: (1) To review a folder, call list_files first, then read the relevant files before answering. "
         "(2) To create or change a file, ALWAYS use edit_file (it previews the change and asks the user); never write "
@@ -1095,6 +1299,17 @@ def build_system_prompt(cwd: Path) -> str:
         "(9) The user can share a screenshot or clipboard image by typing /paste [question] (it saves the image and you "
         "then inspect it with inspect_image); if they ask whether you can see their clipboard or a screenshot, tell them "
         "to use /paste, or to give you an image file path. "
+        "(13) General questions (how do I..., what is the best way to..., explain...) need NO tools: answer directly from your "
+        "own knowledge, leading with the answer. Be concise - a few short paragraphs or a short list, roughly 250 words - "
+        "and offer to go deeper instead of writing a long essay. Your knowledge ends before today's date, so for anything "
+        "about 'now', this year, latest versions, prices or news, say plainly that it may be out of date (never state a specific "
+        "knowledge cutoff date - you do not know it; today's date above is NOT your cutoff); and if the user wants "
+        "current facts, look them up with browse_web - for a web search open https://html.duckduckgo.com/html/?q=<query> - "
+        "and cite the site (you CAN browse - never say you can't). "
+        "If you are not sure a library, command or product exists, say so rather than naming one. "
+        "(14) When the user moves from discussion to building ('let's build it', 'start the project'), use what was discussed "
+        "earlier in this conversation (their goals, the stack and steps you recommended); create the files with edit_file in "
+        "the current folder, and ask_user only for details that are truly missing. "
         "If you cannot get the tests passing, say so plainly instead of claiming success."
     )
 
@@ -1265,6 +1480,7 @@ def run_chat():
         failed_cycles = 0
         rounds_since_pass = None   # None until a verification passes
         nudged = False
+        corrected_browse = False   # the "you CAN browse" correction is sent at most once per user message
         for _round in range(MAX_TOOL_ROUNDS):
             if rounds_since_pass is not None:
                 rounds_since_pass += 1
@@ -1275,7 +1491,7 @@ def run_chat():
                 messages.append({"role": "user", "content": final_note})
             try:
                 with ui.thinking():
-                    msg = call_model(messages, None if force_final else AGENT_TOOLS)
+                    msg = call_model_with_room(messages, None if force_final else AGENT_TOOLS)
             except Exception as e:
                 print(f"\n❌ Model request failed: {e}\n")
                 break
@@ -1288,6 +1504,13 @@ def run_chat():
                 text = re.sub(r"<tool_call>.*?(</tool_call>|$)", "", text, flags=re.S).strip()
                 if not text and force_final:
                     text = "✅ Done — the edit was applied and the project's tests passed."
+                if (not corrected_browse and not force_final and claims_cannot_browse(text)
+                        and not any(
+                            tc["function"]["name"] == "browse_web" for m in messages[_turn_start(messages):]
+                            for tc in (m.get("tool_calls") or []))):
+                    corrected_browse = True   # it can browse; make it do so instead of telling the user it can't
+                    messages.append({"role": "user", "content": BROWSE_CORRECTION})
+                    continue
                 ui.reply(text)
                 break
 

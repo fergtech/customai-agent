@@ -78,6 +78,28 @@ class Provenance(Base):
         self.assertTrue(c.is_traceable("ada@example.org"))
 
 
+class ToolsNeverCrashTheSession(Base):
+    def test_list_files_on_a_file_explains_instead_of_crashing(self):
+        f = Path(tempfile.mkdtemp()) / "notes"; f.write_text("x")
+        out = c.execute_tool_call("list_files", {"directory": str(f)})
+        self.assertIn("is a file", out)
+        self.assertIn("read_text_file", out)
+
+    def test_unexpected_exceptions_become_error_text(self):
+        for name, target, args in (("list_files", "Path", {"directory": "."}),):
+            with mock.patch.object(c.Path, "iterdir", side_effect=PermissionError("denied by OS")):
+                out = c.execute_tool_call(name, args)
+            self.assertTrue(out.startswith("Error: list_files failed (PermissionError"), out)
+        with mock.patch.object(c, "run_powershell", side_effect=OSError("boom")), mock.patch("builtins.input", return_value="y"),                 mock.patch("builtins.print"):
+            out = c.execute_tool_call("run_powershell", {"command": "echo hi"})
+        self.assertIn("run_powershell failed (OSError: boom)", out)
+
+    def test_ctrl_c_is_still_an_interrupt_not_swallowed(self):
+        with mock.patch.object(c.Path, "iterdir", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                c.execute_tool_call("list_files", {"directory": "."})
+
+
 class AskedAbout(Base):
     def setUp(self):
         super().setUp()

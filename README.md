@@ -18,6 +18,7 @@ A local-first, Windows command-line AI assistant. Run `citinetai` in any folder 
 | **Images & screenshots** | `inspect_image` sends a PNG/JPG/WebP to a vision model. `/paste` takes an image straight off your clipboard (e.g. Win+Shift+S). You can also mention a file path, including a quoted path with spaces. | none (read-only) |
 | **Browse the web** | just ask ("browse ferg.tech and summarize what it's about"). `browse_web` opens the page in a visible Chrome window via Playwright and returns its main text, its links and its numbered form fields, so the agent can follow About / Careers / project links on its own. The scheme is optional. | once per site per session |
 | **Fill in and submit web forms** | `browser_fill`, `browser_upload`, `browser_click`, `browser_submit`: e.g. "go to its careers page and apply for the Robotics Engineer job with my resume at C:\\...\\resume.pdf". See *Forms and applications* below. | typing, uploading and submitting each ask, every time |
+| **General questions** | ask anything unrelated to the folder ("what's the best way to build an IDE in 2026?"): no tools are used, answers are kept short (~250 words), time-sensitive questions open with a caveat that the model's knowledge may be out of date, and live facts (prices, news, latest versions) are looked up with `browse_web` (a DuckDuckGo search page) instead of guessed. If the model wrongly says it can't browse, it is corrected once. Then say "build it here" and it builds in the current folder from the conversation so far. | none for chat; the site approval above for lookups |
 | **Asks instead of guessing** | `ask_user` lets the agent stop and ask you for anything it wasn't given. | n/a |
 | **PowerShell** | `run_powershell` for running tests, git, inspecting things. Writing files through PowerShell is blocked in favour of `edit_file`. | every command |
 
@@ -160,7 +161,8 @@ python citinetai/tests/image_bench.py [filter]   # screenshot / image understand
 python citinetai/tests/paste_bench.py [filter]   # /paste from the real clipboard + quoted-path paste
 python citinetai/tests/browse_bench.py [filter]  # plain-language browsing against a local test site
 python citinetai/tests/apply_bench.py [filter]   # "apply for this job with my resume" end to end against a local test site (nothing real is submitted)
-python -m unittest tests.test_browser_agent tests.test_trust tests.test_policy tests.test_ui_input   # 108 unit tests (run from citinetai/)
+python citinetai/tests/qa_bench.py [filter]      # open-ended questions, live-data honesty, chat-then-build, a long session
+python -m unittest tests.test_browser_agent tests.test_trust tests.test_policy tests.test_ui_input tests.test_history tests.test_qa_guards   # 145 unit tests (run from citinetai/)
 python citinetai/tests/run_tests.py              # scripted scenarios against a mock server (no model needed)
 ```
 
@@ -173,6 +175,7 @@ Latest run (2026-12-03, Cloudflare Llama 3.3 70B with local fallback available):
 | Clipboard & path paste | 3/3 |
 | Browse (plain language, local test site) | 4/4 |
 | Apply (text resume, declined at review, image resume) | 3/3, run on the local granite model |
+| Q&A (IDE in 2026, content creator, live price, chat-then-build, long session) | 5/5 on the local granite model (never run with Cloudflare as the model) |
 
 Timings are noisy: the edit and image benches ran at the same time, and Cloudflare rate limits can push a run onto the local model mid-session. `citinetai/docs/TEST_PLAN.md` has the longer test history.
 
@@ -185,5 +188,7 @@ Timings are noisy: the edit and image benches ran at the same time, and Cloudfla
 - **Cloudflare free allocation runs out:** the free daily allowance (10,000 neurons) was exhausted during benchmarking. CitinetAI then falls back to the local model for the rest of the session, which works but is much slower on larger edits (a 5-test Pomodoro edit took 46s on Cloudflare and 339-735s on local granite). Edit benchmark accuracy was comparable on both (local 10/10, Cloudflare 9/10).
 - **Forms are only proven on a local test site.** The apply flow has been tested end to end against a purpose-built local site (a real Chrome, a real model, 3/3), never against a real job board, and not with Cloudflare as the model. Real sites bring things it doesn't handle: logins and CAPTCHAs (you do those yourself in the Chrome window), forms inside iframes, multi-step wizards, custom dropdown widgets that aren't real `<select>` elements, and sites that need an account.
 - **Browser:** `browse_web` launches its own Chrome window; it can't take over a tab you already have open.
+- **Long conversations are summarized.** To stay inside the model's context (12k tokens locally), older turns are condensed into notes, oldest bulky tool output first; you are told when it happens. Details from early on can be lost or blurred. The long-session bench did not actually trigger compaction (the history never reached the limit), so that path is covered by unit tests only.
+- **General answers can still be wrong.** The local 8B model gives shallow or partly invented specifics (library names, figures) and may drift from what it recommended when it builds (it recommended Express/FastAPI/SQLite and built plain HTML). Treat recommendations as a starting point; ask it to look things up.
 - **Small models need more asking.** The local 8B model completed the flow, but only because the safeguards forced it to ask rather than assume; expect several questions. It sometimes makes unrequested extra reads.
 - **Not a sandbox:** PowerShell and browser actions run directly on your machine (see Safety model). Only file edits are previewed in an isolated copy.

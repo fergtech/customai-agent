@@ -34,7 +34,10 @@ SENSITIVE = re.compile(r"(password|passwd|card.?num|cc.?num|cvv|cvc|security.?co
 
 PAGE_JS = r"""() => {
   const root = document.querySelector('main, article, [role=main]') || document.body;
+  const hidden = [...root.querySelectorAll('select, script, style, noscript')].map(e => [e, e.style.display]);
+  hidden.forEach(([e]) => { e.style.display = 'none'; });   // long dropdown menus would otherwise bury the content
   const text = (root.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
+  hidden.forEach(([e, d]) => { e.style.display = d; });
   const seen = new Set(), links = [];
   for (const a of document.querySelectorAll('a[href]')) {
     const h = a.href;

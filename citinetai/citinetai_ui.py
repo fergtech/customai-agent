@@ -30,6 +30,7 @@ def _want_rich() -> bool:
 
 
 FANCY = _want_rich()
+_STATUS = {"on": False}
 console = Console(highlight=False) if FANCY else None
 
 
@@ -45,10 +46,15 @@ def reply(text: str) -> None:
 
 @contextlib.contextmanager
 def thinking(label: str = "Thinking..."):
-    """Spinner while waiting for the model. Never used around anything that prompts the user."""
-    if FANCY:
-        with console.status(f"[dim]{label}[/dim]", spinner="dots"):
-            yield
+    """Spinner while waiting for the model. Never used around anything that prompts the user.
+    Re-entrant: rich allows only one live display, so a spinner opened inside another one does nothing."""
+    if FANCY and not _STATUS["on"]:
+        _STATUS["on"] = True
+        try:
+            with console.status(f"[dim]{label}[/dim]", spinner="dots"):
+                yield
+        finally:
+            _STATUS["on"] = False
     else:
         yield
 
