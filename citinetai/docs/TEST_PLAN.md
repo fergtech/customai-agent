@@ -1,31 +1,48 @@
 # citinetai test plan
 
-Run: `python tests/run_tests.py` (exit code 0 = all pass).
+CitinetAI has a single entry point: `citinetai` always opens the chat. The old subcommands (`fast`, `explain`,
+`explain-file`, `explain-selection`, `commit`, `deep`, `deep-explain`, `chat`, `aider-task`) were removed in Round 6;
+extra arguments just print a one-line note and are ignored (`--debug` still works).
 
-## How it works
-- Each scenario runs through `cmd /c citinetai ...` (the real `citinetai.bat`), so PATH/bat/arg-forwarding is exercised.
-- `tests/mock_server.py` is a scripted OpenAI-compatible server on `localhost:1234` standing in for LM Studio.
-  Cloudflare env vars are removed so the local backend is chosen.
+## Test suites
+| Suite | Command | Needs a real model? |
+|---|---|---|
+| Mock end-to-end | `python tests/run_tests.py` | no (scripted mock server) |
+| Policy / sandbox unit tests | `python -m unittest tests.test_policy -v` | no |
+| Prompt line (keys, history, completion, attachments) | `python -m unittest tests.test_ui_input -v` | no |
+| Real-model tool calling | `python tests/real_agent_test.py [case ...]` | yes |
+| Edit benchmark | `python tests/edit_bench.py [filter]` | yes |
+| Image / screenshot benchmark | `python tests/image_bench.py [filter]` | yes |
+| Clipboard / path paste benchmark | `python tests/paste_bench.py [filter]` | yes (overwrites the Windows clipboard) |
+| Browse benchmark | `python tests/browse_bench.py [filter]` | yes (needs Chrome; uses a local test site) |
+| Apply benchmark (resume -> job application) | `python tests/apply_bench.py [filter]` | yes (needs Chrome; local test site, nothing real submitted) |
+| Browser actions + safety (real headless Chrome, local site) | `python -m unittest tests.test_browser_agent -v` | no |
+| Provenance / ask_user / documents / site approval / `/model` | `python -m unittest tests.test_trust -v` | no |
+
+Latest status: mock suite 7/7, unit tests 108/108 (policy 38, prompt line 20, browser agent 21, trust 29).
+
+## Mock end-to-end suite (`tests/run_tests.py`)
+- Each scenario runs through `cmd /c citinetai` (the real `citinetai.bat`), so PATH, the bat and arg forwarding are exercised.
+- `tests/mock_server.py` is a scripted OpenAI-compatible server on `localhost:1235` standing in for LM Studio (which owns 1234).
+  The Cloudflare env vars are removed so the local backend is chosen.
 - `tests/fakebin/lms.bat` shadows `lms` so no real model is loaded onto the GPU.
 - Every request the CLI sends is logged to `tests/requests.log`.
 
-## Scenarios
 | # | Scenario | Expect |
 |---|----------|--------|
-| 1 | `citinetai` alone, stdin `exit` | Agent Mode banner, backend line, "Goodbye" |
-| 2 | bare, plain chat message | model reply printed |
-| 3 | `citinetai fast <prompt>` | FAST RESPONSE + reply |
-| 4 | `explain-file <path>` | reply |
-| 5 | `explain-selection <path> 1 2` | reply (quoted paths with spaces OK) |
-| 6 | `explain <missing path>` | "Path not found" |
-| 7 | `commit` outside a repo | no crash |
-| 8 | **Agentic**: prompt triggers list_files -> read_text_file -> run_powershell, user approves | each tool called, results fed back to model, real file contents and PowerShell output reach the final answer |
-| 9 | **Agentic**: PowerShell denied | "User denied command execution", loop still finishes |
+| 1 | `citinetai`, stdin `exit` | banner, backend line, safety line, "Goodbye" |
+| 2 | plain chat message | model reply printed |
+| 3 | legacy subcommand (`citinetai explain-file x.py`) | "no subcommands" note, still opens the chat, exits cleanly |
+| 4 | `citinetai --debug` | starts and exits cleanly |
+| 5 | **Agentic**: prompt triggers list_files -> read_text_file -> run_powershell, user approves | each tool called, real file contents and PowerShell output reach the final answer; PowerShell prompt says UNSANDBOXED |
+| 6 | **Agentic**: PowerShell denied | "User denied the action", loop still finishes |
+| 7 | **Agentic**: EOF at the approval prompt | fails closed (denied), no crash |
 
-## Not covered (needs a real model / browser)
-- Real model quality / tool-call formatting by granite or Cloudflare Llama.
-- `inspect_image` (vision swap) and `browse_web` (Playwright + Chrome).
-- `deep`, `deep-explain`, `chat`, aider hand-off paths.
+## Not covered by the mock suite (needs a real model / browser)
+- Real model quality and tool-call formatting (granite, Cloudflare Llama): see the real-model test and benchmarks below.
+- `inspect_image` (vision) and the `/paste` clipboard command: see Round 9.
+- `browse_web` / `/browse` (Playwright + Chrome): see Rounds 3-4.
+- A real quota/429 from Cloudflare: the fallback is covered by unit tests and was seen live in Rounds 8 and 9, but can't be forced on demand.
 
 ## Real-model tool-calling test
 `python tests/real_agent_test.py [case ...]` drives bare `citinetai` against the live backend
@@ -125,3 +142,52 @@ Run: `python tests/edit_bench.py [name-filter]`; logs in tests/sandbox/edit_benc
   (a pass is no longer final: the model is told to compare with the request, capped at 4 more rounds).
 - Run 2 (after fixes; Cloudflare quota already spent so ALL tasks ran on the local granite fallback): 10/10, 511s total, avg 51s/task.
 - Unit tests 38/38, mock suite 7/7.
+
+## Round 9 - image, clipboard paste and edit re-run (2026-12-03)
+Added `/paste [question]` (clipboard image or copied image file -> temp PNG -> agent turn using `inspect_image`) and two benchmarks.
+- `tests/image_bench.py`: generated PNGs with known content (shapes + text, terminal traceback, warning dialog). 3/3; the agent called `inspect_image` each time and read the expected facts.
+- `tests/paste_bench.py`: `clipboard_paste` (real Windows clipboard -> `/paste`, found ZeroDivisionError on line 42), `clipboard_empty` (prints "No image on the clipboard", no model call, no crash), `path_paste_quoted` (quoted absolute path with spaces, file outside the cwd). 3/3.
+- Edit benchmark on Cloudflare: 9/10 first run (734s, avg 73s/task); the miss, `bugfix_with_tests`, made 0 edits in 27s and passed on re-run (49s). The re-run's log shows a Cloudflare 429 and fallback to the local model; rate limiting is the likely cause of the miss but it was not confirmed. The image and edit benches overlapped, so timings are upper bounds.
+- Not tested: a live Win+Shift+S snip (the tests put the image on the clipboard programmatically).
+- `image_bench.py` / `paste_bench.py` create `tests/sandbox/` themselves, since it is gitignored.
+
+## Round 10 - terminal UI, phase 1 (2026-12-03)
+New `citinetai_ui.py` (uses `rich`, optional): markdown-rendered answers, a spinner during model calls, boxed diff preview, boxed UNSANDBOXED approval panel. Styling is applied only when stdout is a TTY, `rich` is installed and `CITINETAI_PLAIN`/`NO_COLOR` are unset; otherwise the exact old plain text is printed, so `drive.py` (which parses `PowerShell: ...
+Approve? (y/N): `) and the mock suite are unaffected: mock suite 7/7, policy tests 38/38, paste bench 3/3.
+- Styled output was checked by forcing rich mode and rendering the drone answer, a diff and an approval panel to text; not yet eyeballed in a live terminal.
+- Found from a user screenshot: asking "can you see the image in my clipboard?" got "I can't access your clipboard" because the model didn't know about `/paste` (a rule in the system prompt was ignored by the local fallback model). Fixed deterministically: a message that asks about the clipboard attaches the clipboard image automatically when one is present (otherwise the model answers normally). Verified live: image on the clipboard + that question -> traceback read correctly.
+- Next phases: input line (history, completion, multi-line, Ctrl+V image paste), then streaming (Cloudflare's SSE digit-dropping bug may keep it non-streamed there).
+
+## Round 11 - terminal UI, phase 2: the input line (2026-12-03)
+`citinetai_ui.InputReader` (prompt_toolkit, optional): persistent history, slash-command Tab completion, multi-line input, Alt+V / Ctrl+V image attach with a bottom-bar indicator, Alt+X to clear, Ctrl+C cancels a line (it used to be an unhandled interrupt), Ctrl+D quits. Only active when stdin and stdout are both TTYs and `CITINETAI_PLAIN`/`NO_COLOR` are unset; otherwise it is plain `input()` and never returns attachments, so `drive.py` and the mock suite are unaffected.
+- `tests/test_ui_input.py` (19 tests, no terminal needed, uses prompt_toolkit's pipe input): Enter submits, Alt+Enter / Ctrl+J newlines, bracketed multi-line paste stays one message, Alt+V and Ctrl+V attach, attach with no image attaches nothing, Alt+X clears, two images, Ctrl+D/Ctrl+C, toolbar text, history across sessions, completion rules, plain fallback, and `run_chat` integration (attached image -> message with the path; image-only gets "Describe this image."; Ctrl+C keeps the chat alive; empty line ignored).
+- Test-harness finding: prompt_toolkit loads history in the background, so an Up-arrow delivered instantly at startup finds nothing. The test sends it after 0.5s (a human can't type that fast). Not an app bug.
+- Mock suite 7/7, policy tests 38/38, paste bench still passes.
+- Not verified: behavior in a real Windows terminal (look of the toolbar and completion menu; whether Windows Terminal delivers Ctrl+V to the app when only an image is on the clipboard, which is why Alt+V is the documented key).
+- **Regression found live (user run) and fixed:** after `/browse`, the next prompt crashed with `RuntimeError: asyncio.run() cannot be called from a running event loop`. Cause: the persistent Playwright sync session leaves an asyncio loop running in the main thread, and prompt_toolkit's `prompt()` calls `asyncio.run()`. Fix: `session.prompt(..., in_thread=True)` (the prompt gets its own loop). Test `WithPlaywrightRunning` starts Playwright, then reads; verified it fails with the original error without the fix and passes with it. The phase-2 tests missed it because none of them started Playwright.
+
+## Round 12 - plain-language browsing (2026-12-03)
+Prompted by a live run: `/browse https://ferg.tech summarize what this business is all about` treated the sentence as a search-box query (silently ignored), dumped a page cut off mid-word, and never asked the model.
+- `exec_browse_web`: URL normalized (`ferg.tech` -> https, `localhost:3000` -> http), waits for load/network-idle, returns the page's main content (`<main>`/`<article>` if present, else body) up to 12,000 chars cut at a paragraph boundary with a "N more characters not shown" note, plus up to 60 links (`text -> url`) so the model can follow About/Careers/project links. Search is reported honestly ("typed ... into ..." or "no search box was found ... NOT searched"). The approval prompt shows the normalized URL.
+- Tool description + system prompt rule 5: open/browse/visit/summarize -> call `browse_web` and answer from the text; follow links for deeper questions; use `search_query` only for real searches.
+- `/browse <url> <question>` now asks the agent about the page (page text + question sent as a normal turn); `/browse <url> search: <text>` is the explicit search form; `/browse <url>` just shows the page. Page text can't trigger the clipboard auto-attach.
+- `tests/browse_site.py`: local test site (home, about, careers list, job page with an application form that records POSTs). `tests/browse_bench.py`: 4 plain-language tasks (bare host summarize; follow About link for founding year + HQ; careers listing; `/browse url question`). 4/4 on the local granite fallback (Cloudflare was 429-limited); the agent followed links by itself. `drive.py` now auto-approves browser prompts for localhost only.
+- Not done: clicking, form filling, file upload, login, or any submission. See the job-application design discussion.
+
+## Round 13 - forms, applications, "never invent", /model (2026-12-03)
+Goal (user): plain-language "open [site], go to its careers page and apply for a job based on this resume" (resume as a path or a pasted image), with site-scoped approval, explicit OK for typing/uploading/submitting, a submit review, the agent never inventing claims (universally; the application being the case study), and the model switchable by the user.
+
+**New code:** `browser_agent.py` (read/click/fill/upload/submit, site approval, live-form snapshot; independent of citinetai.py), `ask_user` and provenance (`USER_FACTS`, `is_traceable`, `was_asked_about`) and `/model` in `citinetai.py`, PDF/DOCX text extraction in `read_text_file`, `ui.question_panel`.
+**Approval model:** a site is approved once per session (typed `/browse` counts); each fill, upload and submit asks every time; submit shows the form read back from the live DOM; passwords/card/ID fields are never typed; page text is never a trusted source. Ports count as part of the site (two local sites are different sites).
+**Never invent (mechanical, not just a prompt):** `browser_fill` refuses any value not traceable to the user's messages, files the agent read, image transcriptions or `ask_user` answers - short text and every choice (select / checkbox / radio) - and tells the model to `ask_user`; only prose >= 60 chars (cover letter) may be model-written, flagged. A tick box/dropdown is allowed if the user answered an `ask_user` question about that field (matched by stemmed words). System-prompt rules 10-12 state the same for the whole agent.
+
+**Found by the tests, fixed:**
+- Wrapping `<label>` text included the dropdown's own options ("...US? Select... Yes No"); labels are now cloned with controls removed.
+- A required dropdown still on its "Select..." placeholder was reported as filled in the submit review (so no "REQUIRED but empty" warning); an empty-valued select now counts as empty.
+- First real-model run (local granite) *guessed* "Yes" for work authorization: the flag-only design let a skimmable warning be the only guard. Replaced by the refusal gate above; re-run: the model asks instead.
+- Port-blind site approval: now includes non-default ports.
+
+**Mutation checks** (broke the code on purpose; tests must fail): `is_traceable` always True -> 5 failures; `browse_web` never asking -> 4; submit skipping its review -> 3. All restored.
+**Results:** 108 unit tests pass; mock 7/7; paste 3/3; browse 4/4; apply 3/3 (local granite via the Cloudflare-429 fallback): text resume (exactly one application, name/email/phone exactly from the resume, authorization from the user's answer, resume file byte-identical), declined at the review (site received 0 posts), image resume (vision transcription; same checks).
+**Observed in the real-model logs:** it tried to tick the terms box unasked (refused, then asked the user); when the scripted user answered "I would rather not say" to the terms question it stopped and asked for a clear yes/no instead of assuming consent.
+**Not done / not verified:** never run against a real job site or with Cloudflare as the model; iframes, custom (non-`<select>`) dropdowns, multi-step wizards, logins/CAPTCHAs are out of scope; the styled review panels were not eyeballed in a live terminal.
