@@ -1,0 +1,14 @@
+custom-compute_build-steps-templates*
+custom-compute-build_plan*
+citinetai.zip
+.claude/
+*citinetai_old.txt
+*citinetai.txt
+*py.txt
+
+# test artifacts / caches
+citinetai/tests/sandbox/
+citinetai/tests/requests.log
+citinetai/tests/*.bak
+__pycache__/
+*.pyc
