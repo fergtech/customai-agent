@@ -55,7 +55,7 @@ def main():
         searched = "Search:" in full and "was NOT searched" not in full
         ok = not miss and not pages_miss and not searched and "[TIMEOUT]" not in full and "Traceback" not in full
         res.append(ok)
-        backend = "local-fallback" if "Cloudflare unavailable" in full else ("cloudflare" if os.environ.get("CF_API_TOKEN") else "local")
+        backend = drive.backend_of(full)
         print(f"{'PASS' if ok else 'FAIL'}  {name:<22} {secs:>4}s  pages={sorted(seen)}  backend={backend}"
               + (f"  answer-missing={miss}" if miss else "") + (f"  pages-missing={pages_miss}" if pages_miss else "")
               + ("  USED-SEARCH-BOX" if searched else "") + (f"  denied={denied}" if denied else ""))

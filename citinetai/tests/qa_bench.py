@@ -160,7 +160,7 @@ def run(name, sc):
     problems, info = sc["check"](full, d)
     if "[TIMEOUT]" in full:
         problems.append("timed out")
-    backend = "local-fallback" if "Cloudflare unavailable" in full else ("cloudflare" if os.environ.get("CF_API_TOKEN") else "local")
+    backend = drive.backend_of(full)
     print(f"{'PASS' if not problems else 'FAIL'}  {name:<26} {secs:>4}s  backend={backend}  {info}" + (f"\n      problems: {problems}" if problems else ""))
     (HERE / "sandbox").mkdir(exist_ok=True)
     (HERE / "sandbox" / f"qa_bench_{name}.log").write_text(full, encoding="utf-8")

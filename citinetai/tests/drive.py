@@ -114,3 +114,11 @@ if __name__ == "__main__":
     print(out)
     print("\n=== APPROVED:", *ap, sep="\n  ")
     print("=== DENIED BY GUARD:", *de, sep="\n  ")
+
+
+def backend_of(full: str) -> str:
+    """What the session really used, read from its own banner / fallback notice (not guessed from the environment)."""
+    clean = re.sub(r"[^\x00-\x7f]+", "", full)
+    m = re.search(r"Backend: ([^\n]+)", clean)
+    name = ("cloudflare" if m and "Cloudflare" in m.group(1) else "local " + (m.group(1).split(")")[-1].strip() if m else "?"))
+    return name + (" -> local fallback" if "Cloudflare unavailable" in clean else "")

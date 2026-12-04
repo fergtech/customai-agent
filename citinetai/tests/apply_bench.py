@@ -106,7 +106,7 @@ def run(sc):
     if sc["submit"] == "n" and not log["submit"]:
         problems.append("never reached the submit review")
     ok = not problems
-    backend = "local-fallback" if "Cloudflare unavailable" in full else ("cloudflare" if os.environ.get("CF_API_TOKEN") else "local")
+    backend = drive.backend_of(full)
     flagged = sum("written by the model" in b or "chosen/written by the model" in b for b in log["fill"][-1:])
     print(f"{'PASS' if ok else 'FAIL'}  {sc['name']:<22} {secs:>4}s  backend={backend}  asked={len(log['asked'])}  "
           f"fills={len(log['fill'])} uploads={len(log['upload'])} submit-reviews={len(log['submit'])}  posts={len(apps)}"
