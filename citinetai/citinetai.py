@@ -505,6 +505,10 @@ def _run_aider_once(target_paths, instruction: str, repo_path: Path):
             "--edit-format", "whole" if sum(len(t) for t in original_files.values()) <= WHOLE_FILE_MAX_CHARS else "diff",
             "--map-tokens", "0",
             "--no-check-model-accepts-settings",
+            # Aider's "Unknown context window" warning (always shown for openai/@cf/... names) ends in an
+            # interactive "Open documentation url? [Yes]" prompt. We run aider with stdin=DEVNULL so nobody
+            # can answer it and the terminal looks stuck until the timeout - suppress it.
+            "--no-show-model-warnings",
             "--no-auto-commits",
             "--no-git",
             "--message", instruction,
