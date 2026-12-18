@@ -104,9 +104,9 @@ Aider is a heavy dependency that has needed workarounds (it exits 0 on a rate-li
 
 ## Terminal UI
 
-On a real terminal, answers are rendered as markdown with word-aware wrapping, a spinner shows while the model works, and edit diffs and approval prompts appear in bordered, colored panels. When output is piped or redirected (scripts, tests, CI) it prints the same plain text as always.
+On a real terminal, what you type is amber after a `you ❯` prompt, answers sit under a teal `◆ CitinetAI` label as indented markdown with word-aware wrapping, tool calls are dimmed, a spinner shows while the model works, and edit diffs and approval prompts appear in bordered, colored panels. When output is piped or redirected (scripts, tests, CI) it prints the same plain text as always.
 
-The `>>` prompt (on a real terminal) is a full line editor:
+The `you ❯` prompt (on a real terminal; `>>` in plain mode) is a full line editor:
 
 | Key | Action |
 |---|---|

@@ -1441,7 +1441,7 @@ def run_chat():
             b_query = ""
             if b_text.lower().startswith("search:"):
                 b_query, b_text = b_text[len("search:"):].strip(), ""
-            print(f"🛠️  /browse {b_url}" + (f" (search: {b_query})" if b_query else ""))
+            ui.tool(f"/browse {b_url}" + (f" (search: {b_query})" if b_query else ""))
             with ui.thinking("Opening page..."):
                 b_out = exec_browse_web(b_url, b_query)
             if b_text:   # a question about the page: hand page + question to the agent as a normal turn
@@ -1520,7 +1520,7 @@ def run_chat():
                     fn_args = json.loads(tc["function"]["arguments"] or "{}")
                 except json.JSONDecodeError:
                     fn_args = None
-                print(f"🛠️  Calling tool: {fn_name}({fn_args})")
+                ui.tool(f"Calling tool: {fn_name}({fn_args})")
                 tool_output = execute_tool_call(fn_name, fn_args) if fn_args is not None \
                     else "Error: tool arguments were not valid JSON."
                 messages.append({
